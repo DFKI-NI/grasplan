@@ -1,0 +1,59 @@
+# Push an object on a table aside. The goal names a pose selector object (<class>_<instance id>); the server fills the planning
+# scene from the pose selector, so the caller observes the scene first. Off by default (parameter ~push_aside_enabled).
+string object_id
+
+# 'reveal' (see what is behind the object; default when empty) or 'reposition' (move the object away)
+string purpose
+
+# metres the object is to move, 0 = chosen by the server
+float32 distance
+
+# preferred direction in the planning frame, zero = chosen by the server
+geometry_msgs/Vector3 direction_hint
+
+# not supported yet: a goal with this set is refused
+bool allow_side_collisions
+
+# the space the observer cannot see behind the object counts as free
+bool allow_unknown_space
+
+# where the observer looked from; empty frame_id = none (then the goal is refused unless allow_unknown_space is set)
+geometry_msgs/PointStamped view_point
+---
+# NO_FEASIBLE_PUSH, INSUFFICIENT_PERCEPTION, EXECUTION_FAILURE or EXECUTED_UNVERIFIED (the arm moved, nothing is known about
+# the object: the caller observes again and compares)
+string outcome
+string reason
+bool contact_made
+
+# the frame of every position and vector below
+string frame_id
+geometry_msgs/Point initial_position
+geometry_msgs/Vector3 direction
+float32 intended_length
+geometry_msgs/Vector3 intended_displacement
+geometry_msgs/Point contact_point
+string contact_strategy
+# metres the tool travelled along the direction after it touched the object
+float32 pusher_travel
+
+int32 candidates_evaluated
+int32 candidates_feasible
+string[] rejection_reasons
+int32[] rejection_counts
+int32 plans_tried
+string[] secondary_objects
+bool edge_margin_violated
+# the top of the table the object stood on, and the margin from its edge the push kept (for the check after the push)
+geometry_msgs/Point[] table_polygon
+float32 edge_margin
+# whether an octomap was read and unknown clutter tested against the candidates; its stamp
+bool unknown_clutter_checked
+time octomap_stamp
+bool scene_restored
+# whether the arm's reachability ranked the candidates, and why not
+string reachability
+string[] phase_names
+float32[] phase_seconds
+---
+string stage

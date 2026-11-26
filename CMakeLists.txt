@@ -28,6 +28,7 @@ add_action_files(
     InsertObject.action
     PickObject.action
     PlaceObject.action
+    PushObject.action
 )
 
 add_message_files(

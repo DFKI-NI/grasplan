@@ -30,6 +30,7 @@ import importlib
 import json
 import math
 import re
+import threading
 import time
 import traceback
 
@@ -406,8 +407,9 @@ class PickTools:
         rospy.Subscriber('~grasp_type', String, self.graspTypeCB)
 
         # offer action lib server
+        self.motion_lock = threading.Lock()   # a pick and a push share the planner and the arm: one at a time
         self.pick_action_server = actionlib.SimpleActionServer(
-            'pick_object', PickObjectAction, self.pick_obj_action_callback, False
+            'pick_object', PickObjectAction, self.pick_goal, False
         )
         # prepare fallback option because moveit pickup action server ignores preemption requests
         # create joint controller cancellers for both arm and gripper
@@ -416,7 +418,25 @@ class PickTools:
         watch_server(self.pick_action_server)
         self.pick_action_server.start()
 
+        # pushing an object aside (its own action; refused unless ~push_aside_enabled is on): same planner and scene
+        self.push_server = None
+        try:
+            from grasplan.push_aside.server import PushObjectServer
+
+            self.push_server = PushObjectServer(self)
+        except Exception as e:  # noqa: BLE001 - the pick works without it
+            rospy.logwarn(f'push object server not started: {e}')
+
         rospy.loginfo('pick node ready!')
+
+    def pick_goal(self, goal):
+        if not self.motion_lock.acquire(False):
+            self.pick_action_server.set_aborted(PickObjectResult(success=False), 'pick refused: a push runs')
+            return
+        try:
+            self.pick_obj_action_callback(goal)
+        finally:
+            self.motion_lock.release()
 
     @action('pick', lambda goal: goal.object_name)
     def pick_obj_action_callback(self, goal):
