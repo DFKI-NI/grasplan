@@ -699,7 +699,7 @@ def evaluate(scene, direction, settings, distance=None, purpose='reveal', reach=
         cand.terms['purpose'] = 1.0
     reach_score = 0.5
     if reach is not None:
-        r = reach(cand.approach, cand.end)
+        r = reach(cand)
         if r is None or not np.isfinite(r) or r <= 0.0:
             cand.reason = 'out of reach'
             return cand
@@ -713,7 +713,7 @@ def evaluate(scene, direction, settings, distance=None, purpose='reveal', reach=
 def candidate_pushes(scene, settings=None, distance=None, purpose='reveal', hint=None, reach=None):
     '''
     every PushCandidate of scene.target, the feasible ones first by falling score, then the rejected ones.
-    reach: callable(approach (3,), end (3,)) -> the line's score 0..1 (the minimum along it) or None / 0 = cannot be reached
+    reach: callable(candidate) -> the score 0..1 of the line the tool drives for it or None / 0 = cannot be reached
     ValueError when the table is unknown (no push is planned without it) or a setting is not a finite number
     '''
     s = (settings or PushSettings()).checked()

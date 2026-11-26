@@ -63,6 +63,7 @@ MAX_RAISE = 0.01   # hard: how far over the contact height the tool may stand
 STILL = (0.002, 0.5, 3.0)   # an arm stands when no joint moves this far (rad) in this long (s of ROS time), seen within this long (s of wall time)
 START_TOLERANCE = 0.01   # rad, how far from the start of a trajectory move_group lets the arm be (its own default)
 NOT_USED = 'reachability not used in the ranking'
+NOT_ASKED = 'reachability not asked: no candidate left to score'
 
 
 class PushRefused(Exception):
@@ -355,9 +356,9 @@ class PushAside:
 
     def reach(self):
         '''(callable(approach, end) -> the line's score 0..1 or None = the arm cannot follow it, what to say about it). The callable
-        is None when there is no reachability service: every line ranks the same then, none is out of reach. It raises ReachFailed
-        when the service fails. The points are at the contact height, where the skill puts the TCP (raised by at most MAX_RAISE)'''
-        name = rospy.get_param('~push_reach_service', 'arm_reachability/line_score')
+        is None when no reachability service is named (the default) or it is not there: every line ranks the same then, none is out
+        of reach. It raises ReachFailed when the service fails'''
+        name = rospy.get_param('~push_reach_service', '')
         if not name:
             return None, f'{NOT_USED} (switched off)'
         failed = []
@@ -388,6 +389,41 @@ class PushAside:
             return score
         return line, said
 
+    @staticmethod
+    def reach_angle(candidate):
+        return f'angle_deg={np.degrees(np.arctan2(candidate.direction[1], candidate.direction[0])):.4f}'
+
+    def log_reach(self, candidate, settings, lines):
+        '''one line per candidate whose line was scored: the tool line that was asked for and how its total came about (a candidate
+        rejected before the score has no line). Text only, nothing depends on it'''
+        if candidate.reason and candidate.reason != 'out of reach':
+            return
+        try:
+            start, end, back = lines[id(candidate)]
+            t = candidate.terms
+            score = f'{t["reach"]:.9f}' if 'reach' in t else 'out_of_reach'
+            ends = ' '.join(f'{k}={",".join(f"{float(v):.9f}" for v in p)}' for k, p in (('approach', start), ('end', end)))
+            rest = ' '.join(f'{k}={t[k]:.9f}' for k in ('field', 'length', 'purpose')) + f' back={back:.9f}'
+            if 'reach' in t:
+                rest += f' weights={",".join(f"{float(v):g}" for v in settings.weights)} total={candidate.score:.9f}'
+            rospy.loginfo(f'push reach: {self.reach_angle(candidate)} {ends} reach={score} {rest}')
+        except Exception as e:  # noqa: BLE001 - a log line never stops a push
+            rospy.logwarn(f'push reach: no line for a candidate ({e})')
+
+    def log_chosen(self, candidate, attempt, flip, names, solution):
+        '''the planned joints where the tool starts towards the object and where the push ends (text only)'''
+        rospy.loginfo(f'push reach: attempt {attempt} {self.reach_angle(candidate)} result=planned')
+        try:
+            subs = dict(zip(names, solution.toMsg().sub_trajectory))
+            first, last = subs['forward to the contact'].trajectory.joint_trajectory, subs['push'].trajectory.joint_trajectory
+
+            def joints(t, k):
+                return ','.join(f'{j}:{float(q):.9f}' for j, q in zip(t.joint_names, t.points[k].positions))
+            rospy.loginfo(f'push chosen: attempt {attempt} {self.reach_angle(candidate)} flip={int(bool(flip))} '
+                          f'start_joints={joints(first, 0)} end_joints={joints(last, -1)}')
+        except Exception as e:  # noqa: BLE001 - a log line never stops a push
+            rospy.logwarn(f'push chosen: no joints line ({e})')
+
     def tool_heights(self, candidate, table_top):
         '''(TCP height at the contact, raised, the fingertips' lowest point below the TCP (<= 0)) for this candidate'''
         lowest = 0.0
@@ -409,15 +445,22 @@ class PushAside:
         up = max(number('~push_lift', 0.15, 0.05, MAX_LIFT), needed)
         return up if up <= MAX_LIFT else None
 
+    @staticmethod
+    def tcp_line(candidate, tcp_z, settings):
+        '''the straight line the tool centre point drives for this candidate: (where it starts, where the fingers touch, where the
+        push ends, how far it stays behind the contact side). One place: the motion is planned on it and the reachability is asked for it'''
+        d = np.array([candidate.direction[0], candidate.direction[1], 0.0])
+        half = number('~push_finger_half_width', 0.0136, 0.0, 0.03)   # TCP to the fingers' outer face along the push
+        back = half + geo.slant_offset(candidate, settings)   # forward ends where the first fingertip touches, also on a slanted side
+        contact_tcp = np.array([candidate.contact[0], candidate.contact[1], tcp_z]) - d * back
+        return contact_tcp - d * settings.standoff, contact_tcp, contact_tcp + d * candidate.distance, back
+
     def make_task(self, name, table_name, candidate, tcp_z, flip, settings, push_length, up=None):
         '''the MTC task of one candidate: (task, roles, stage names)'''
         mtc, s = self.mtc, settings
         d = candidate.direction
         fingers = self.finger_links()
-        half = number('~push_finger_half_width', 0.0136, 0.0, 0.03)   # TCP to the fingers' outer face along the push
-        back = half + geo.slant_offset(candidate, s)   # forward ends where the first fingertip touches, also on a slanted side
-        contact_tcp = np.array([candidate.contact[0], candidate.contact[1], tcp_z]) - np.array([d[0], d[1], 0.0]) * back
-        pre = contact_tcp - np.array([d[0], d[1], 0.0]) * s.standoff
+        pre, contact_tcp, _, _ = self.tcp_line(candidate, tcp_z, s)
         hover = pre + np.array([0.0, 0.0, number('~push_hover', 0.10, 0.02, 0.30)])
         rotation = motion.tool_rotation(d, flip)
         frame = self.tools.global_reference_frame
@@ -551,6 +594,15 @@ class PushAside:
         distance = goal.distance if goal.distance > 0 else None
         seen = []   # the octomap points of every read of this goal
 
+        lines = {}   # what the reachability was asked for: candidate -> (start, end, how far behind the contact side)
+
+        def asked(reach, table_top):
+            def score(c):
+                start, _, end, back = self.tcp_line(c, self.tool_heights(c, table_top)[0], settings)
+                lines[id(c)] = (start, end, back)
+                return reach(start, end)
+            return score
+
         def look(reach=None):
             '''the scene and the candidates of now, filled into the result'''
             scene, table, stamp = self.build_scene(view, name, matrix, size, settings)
@@ -565,10 +617,15 @@ class PushAside:
             target = scene.target
             result['initial_position'] = (float(target.center[0]), float(target.center[1]), float((target.bottom + target.top) / 2.0))
             try:
-                candidates = geo.candidate_pushes(scene, settings, distance, purpose, hint, reach)
+                candidates = geo.candidate_pushes(scene, settings, distance, purpose, hint, None if reach is None else asked(reach, table[2]))
             except ValueError as e:
                 raise PushRefused(oc.INSUFFICIENT_PERCEPTION, str(e))
             result['candidates_evaluated'] = len(candidates)
+            if reach is not None:
+                if not lines:   # every candidate was rejected before its line came to be scored: the map answered nothing
+                    result['reachability'] = NOT_ASKED
+                for c in candidates:
+                    self.log_reach(c, settings, lines)
             if purpose == 'reposition' and hint is not None:   # the caller chose the direction: it is only checked and clipped
                 h = np.array(hint) / np.linalg.norm(hint)
                 candidates = [c for c in candidates if c.direction @ h > 0.9999]
@@ -594,6 +651,7 @@ class PushAside:
         try:
             scene, table, candidates, feasible = look(reach)
         except ReachFailed as e:   # all ranked the same: some scored and some not would prefer lines for no reason
+            reach = None
             result['reachability'] = f'{NOT_USED} ({e})'
             scene, table, candidates, feasible = look()
         target = scene.target
@@ -606,6 +664,8 @@ class PushAside:
             if is_preempted():
                 raise self.cancelled()
             tried += 1
+            if reach is not None:
+                rospy.loginfo(f'push reach: planning attempt {tried} {self.reach_angle(candidate)}')
             self.open_fingers(candidate.opening)   # planned with the fingers as they will be
             for flip in (False, True):
                 result['plans_tried'] += 1
@@ -616,6 +676,8 @@ class PushAside:
                 failures.append(f'{self.mtc.last_plan_failure or "not planned"}')
             if chosen:
                 break
+            if reach is not None:
+                rospy.loginfo(f'push reach: attempt {tried} {self.reach_angle(candidate)} result=failed reason={"; ".join(failures[-2:])}')
         phases['plan'] = time.monotonic() - plan_start
         if chosen is None:
             raise PushRefused(oc.NO_FEASIBLE_PUSH, cable_detour.explain_refusal(
@@ -623,6 +685,8 @@ class PushAside:
                               + '; '.join(sorted(set(failures))) + '; rejected candidates: ' + self.counts_text(result['rejections'])
                               + (f'; the octomap cells inside {name} were not cleared: {cells_stay}' if cells_stay else '')))
         candidate, flip, (task, roles, names), solution, up = chosen
+        if reach is not None:
+            self.log_chosen(candidate, tried, flip, names, solution)
         result['direction'] = tuple(float(v) for v in candidate.direction)
         result['intended_length'] = float(candidate.distance)
         result['contact_point'] = tuple(float(v) for v in candidate.contact)

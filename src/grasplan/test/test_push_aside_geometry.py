@@ -632,23 +632,25 @@ class TestScoreAndContact(unittest.TestCase):
 
     def test_reach_ranks_and_rejects(self):
         table = np.array([[-2, -2], [2, -2], [2, 2], [-2, 2]], dtype=float)
-        left = lambda a, b: 0.9 if b[0] < a[0] - 0.01 else 0.1
+        left = lambda c: 0.9 if c.direction[0] < -0.1 else 0.1
         self.assertLess(best(box(0, 0), table=table, reach=left).direction[0], 0.0)
         for value in (0.0, None, math.nan, -1.0):
-            cands = cp(scene(box(0, 0), table=table), None, None, 'reposition', None, lambda a, b: value)
+            cands = cp(scene(box(0, 0), table=table), None, None, 'reposition', None, lambda c: value)
             self.assertTrue(all(c.reason for c in cands), value)
             self.assertTrue(any(c.reason == 'out of reach' for c in cands))
 
-    def test_reach_gets_the_whole_tool_line(self):
+    def test_reach_gets_the_candidate_with_its_push(self):
         calls = []
         table = np.array([[-2, -2], [2, -2], [2, 2], [-2, 2]], dtype=float)
-        cp(scene(box(0, 0), table=table), None, 0.1, 'reposition', None, lambda a, b: calls.append((a, b)) or 0.5)
+        cp(scene(box(0, 0), table=table), None, 0.1, 'reposition', None, lambda c: calls.append(c) or 0.5)
         self.assertGreater(len(calls), 10)
-        for a, b in calls:
-            self.assertAlmostEqual(float(np.linalg.norm(b - a)), 0.14, places=6)   # standoff + push
+        for c in calls:
+            self.assertAlmostEqual(c.distance, 0.1, places=6)
+            self.assertIn('face_angle_deg', c.terms)
+            self.assertAlmostEqual(float(np.linalg.norm(c.end - c.contact)), 0.1, places=6)
 
     def test_score_is_the_weighted_sum(self):
-        c = along(box(0, 0), (1, 0), settings=g.PushSettings(), distance=0.1, reach=lambda a, b: 0.8)
+        c = along(box(0, 0), (1, 0), settings=g.PushSettings(), distance=0.1, reach=lambda c: 0.8)
         self.assertAlmostEqual(c.score, 0.4 * 0.5 + 0.3 * 0.8 + 0.2 * 1.0 + 0.1 * 1.0)
 
     def test_feasible_first_then_by_score(self):
@@ -713,7 +715,7 @@ class TestFirstFailureWins(unittest.TestCase):
 
     def test_unknown_space_before_out_of_reach(self):
         sc = g.PushScene(box(0, 0, sx=0.2, sy=0.2), TABLE, [], None, (1.2, 0.0))
-        for reach in (lambda a, b: None, lambda a, b: 0.0):
+        for reach in (lambda c: None, lambda c: 0.0):
             cs = g.candidate_pushes(sc, dataclasses.replace(g.PushSettings(), clear_height=1.0), 0.2, 'reposition', None, reach)
             self.assertEqual([c for c in cs if c.direction @ np.array([1.0, 0.0]) > 0.999][0].reason, 'unknown space')
 

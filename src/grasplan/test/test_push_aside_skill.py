@@ -1827,6 +1827,7 @@ class TestReach(Base):
             self.addCleanup(sys.modules.pop, name, None)
         sys.modules['arm_reachability.srv'].LineReachability = object
         self.NOT = 'reachability not used in the ranking'
+        PARAMS['~push_reach_service'] = 'arm_reachability/line_score'   # off unless the launch names it
 
         def proxy(request):
             value = answer(*request)
@@ -1872,6 +1873,7 @@ class TestReach(Base):
         self.assertEqual(r['reachability'], 'reachability scored')
 
     def test_no_package_no_service_no_status_is_not_used(self):
+        PARAMS['~push_reach_service'] = 'arm_reachability/line_score'
         r = self.make()[2].execute(Goal())   # no arm_reachability here
         self.assertEqual(r['outcome'], oc.EXECUTED_UNVERIFIED)
         self.assertIn('not used in the ranking', r['reachability'])
@@ -1889,6 +1891,245 @@ class TestReach(Base):
         PARAMS['~push_reach_service'] = ''
         self.assertIn('switched off', self.make()[2].execute(Goal())['reachability'])
 
+    def lines(self):
+        '''(result of a push, its "push reach:" log lines)'''
+        out = []
+        real, warn = sk.rospy.loginfo, sk.rospy.logwarn
+        sk.rospy.loginfo = sk.rospy.logwarn = lambda text, *a: out.append(text)
+        try:
+            r = self.make()[2].execute(Goal())
+        finally:
+            sk.rospy.loginfo, sk.rospy.logwarn = real, warn
+        return r, [t for t in out if 'push reach:' in t]
+
+    @staticmethod
+    def fields(line):
+        return dict(part.split('=', 1) for part in line.split('push reach: ')[1].split(' ') if '=' in part)
+
+    def test_off_unless_a_service_is_named(self):
+        asked = []
+        self.stub(lambda a, e: asked.append((a, e)) or 0.7)
+        PARAMS.pop('~push_reach_service')
+        sk.rospy.wait_for_service = lambda name, timeout=None: asked.append(name) if 'reach' in name or 'line_score' in name else None
+        r, lines = self.lines()
+        self.assertEqual((r['reachability'], asked, lines), (self.NOT + ' (switched off)', [], []))
+        self.assertEqual(r['outcome'], oc.EXECUTED_UNVERIFIED)
+
+    def test_the_named_service_is_asked(self):
+        names = []
+        self.stub(lambda a, e: 0.7)
+        PARAMS['~push_reach_service'] = 'elsewhere/line_score'
+        sk.rospy.wait_for_service = lambda name, timeout=None: names.append(name) if 'line_score' in name else None
+        self.lines()
+        self.assertEqual(names, ['elsewhere/line_score'])
+
+    def test_wrong_namespace_is_not_used_and_not_out_of_reach(self):
+        asked = []
+        self.stub(lambda a, e: asked.append(1) or 0.7)
+        sk.rospy.wait_for_service = lambda name, timeout=None: (_ for _ in ()).throw(RuntimeError('timeout exceeded')) if 'line_score' in name else None
+        r, lines = self.lines()
+        self.assertEqual((r['outcome'], asked, lines), (oc.EXECUTED_UNVERIFIED, [], []))
+        self.assertIn('timeout exceeded', r['reachability'])
+        self.assertNotIn('out of reach', r['rejections'])
+
+    def test_a_line_per_scored_candidate_adds_up_and_the_attempts_fall(self):
+        n = [0]
+
+        def score(a, e):   # different for every line, so that the order is the score's
+            n[0] += 1
+            return (n[0] * 7 % 10 + 1) / 20.0
+        self.stub(score)
+        plan = sk.PushAside.plan_candidate
+        sk.PushAside.plan_candidate = lambda *a, **k: None   # every attempt fails: all of them show
+        self.addCleanup(setattr, sk.PushAside, 'plan_candidate', plan)
+        r, lines = self.lines()
+        rows = [self.fields(t) for t in lines if 'approach=' in t]
+        self.assertEqual((len(rows), len(rows)), (n[0], r['candidates_feasible']))
+        for f in rows:
+            w = [float(v) for v in f['weights'].split(',')]
+            parts = [float(f[k]) for k in ('field', 'reach', 'length', 'purpose')]
+            self.assertAlmostEqual(sum(x * y for x, y in zip(w, parts)), float(f['total']), delta=1e-6)
+            self.assertEqual((len(f['approach'].split(',')), len(f['end'].split(','))), (3, 3))
+        self.assertGreater(len({f['reach'] for f in rows}), 1)
+        self.assertTrue(all(abs(float(f['back']) - 0.0136) < 1e-9 for f in rows))   # the faces of this box are straight across
+        tried = [t for t in lines if 'planning attempt ' in t]
+        self.assertEqual(len(tried), min(3, len(rows)))
+        self.assertGreater(len(tried), 1)
+        self.assertEqual(len({f['angle_deg'] for f in rows}), len(rows))   # the angle names the candidate
+        total = {f['angle_deg']: float(f['total']) for f in rows}
+        self.assertEqual(len({self.fields(t)['angle_deg'] for t in tried}), len(tried))
+        self.assertEqual([t.split('planning attempt ')[1].split(' ')[0] for t in tried], [str(k + 1) for k in range(len(tried))])
+        values = [total[self.fields(t)['angle_deg']] for t in tried]
+        self.assertEqual(values, sorted(values, reverse=True))
+        self.assertEqual(values[0], max(total.values()))
+
+    def test_a_line_out_of_reach_says_so_and_has_no_total(self):
+        n = [0]
+
+        def score(a, e):
+            n[0] += 1
+            return None if n[0] % 2 else 0.5
+        self.stub(score)
+        r, lines = self.lines()
+        rows = [self.fields(t) for t in lines if 'approach=' in t]
+        out = [f for f in rows if f['reach'] == 'out_of_reach']
+        self.assertEqual((len(rows), len(out)), (n[0], r['rejections']['out of reach']))
+        self.assertTrue(out and len(out) < len(rows) and not any('total' in f for f in out))
+
+    def candidate(self, angle=0.0, reason='', **terms):
+        c = sk.geo.PushCandidate(np.array([1.0, 0.0]), np.array([0.5, 0.2, 0.8]), np.array([0.4, 0.2, 0.8]), 0.10, 0.15, reason=reason, score=0.25)
+        c.terms.update({'face_angle_deg': angle, 'field': 0.1, 'length': 0.2, 'purpose': 0.3, 'reach': 0.4, **terms})
+        return c
+
+    def test_the_line_is_the_tools_not_the_contacts(self):
+        s = sk.geo.PushSettings()
+        start, touch, end, back = sk.PushAside.tcp_line(self.candidate(), 0.77, s)
+        self.assertAlmostEqual(back, 0.0136)
+        np.testing.assert_allclose(touch, [0.5 - 0.0136, 0.2, 0.77])
+        np.testing.assert_allclose(start, [0.5 - 0.0136 - s.standoff, 0.2, 0.77])
+        np.testing.assert_allclose(end, [0.5 - 0.0136 + 0.15, 0.2, 0.77])
+        slanted = sk.PushAside.tcp_line(self.candidate(20.0), 0.77, s)[3]
+        self.assertAlmostEqual(slanted, 0.0136 + (0.05 + s.tip_thickness) * np.tan(np.radians(20.0)))
+
+    def test_the_planned_motion_and_the_question_use_the_same_line(self):
+        asked = []
+        self.stub(lambda a, e: asked.append((a, e)) or 0.7)
+        given = []
+        real = sk.PushAside.tcp_line
+        sk.PushAside.tcp_line = staticmethod(lambda c, z, s: given.append((tuple(c.direction), round(float(z), 9))) or real(c, z, s))
+        self.addCleanup(setattr, sk.PushAside, 'tcp_line', staticmethod(real))
+        r = self.make()[2].execute(Goal())
+        self.assertEqual(r['outcome'], oc.EXECUTED_UNVERIFIED)
+        queried, planned = given[:len(asked)], given[len(asked):]
+        self.assertEqual(len(queried), r['candidates_feasible'])
+        self.assertTrue(planned)
+        self.assertIn(planned[0], queried)   # the same tool height too
+
+    def test_the_lines_asked_for_are_the_tool_lines(self):
+        asked = []
+        self.stub(lambda a, e: asked.append((np.array(a), np.array(e))) or 0.7)
+        _, lines = self.lines()
+        rows = [self.fields(t) for t in lines if 'approach=' in t]
+        self.assertEqual(len(rows), len(asked))
+        for f in rows:
+            start, end = (np.array([float(v) for v in f[k].split(',')]) for k in ('approach', 'end'))
+            self.assertTrue(any(np.allclose(start, a, atol=1e-8) and np.allclose(end, e, atol=1e-8) for a, e in asked))
+            self.assertGreater(float(np.linalg.norm(end - start)), 0.05)
+
+    def test_a_log_line_takes_every_term_and_the_slant(self):
+        out = []
+        c = self.candidate(20.0)
+        push = self.make()[2]
+        s = sk.geo.PushSettings()
+        start, _, end, back = push.tcp_line(c, 0.77, s)
+        real = sk.rospy.loginfo
+        sk.rospy.loginfo = out.append
+        try:
+            push.log_reach(c, s, {id(c): (start, end, back)})
+            for reason in ('table edge', 'blocked by an object'):
+                b = self.candidate(reason=reason)
+                push.log_reach(b, s, {id(b): (start, end, back)})
+        finally:
+            sk.rospy.loginfo = real
+        self.assertEqual(len(out), 1)   # a candidate rejected before the score has no line
+        f = self.fields(out[0])
+        self.assertEqual([float(f[k]) for k in ('field', 'length', 'purpose', 'reach', 'total')], [0.1, 0.2, 0.3, 0.4, 0.25])
+        self.assertAlmostEqual(float(f['back']), 0.0136 + (0.05 + s.tip_thickness) * np.tan(np.radians(20.0)), places=8)
+        np.testing.assert_allclose([float(v) for v in f['end'].split(',')], end, atol=1e-8)
+
+    def test_the_chosen_plan_names_its_joints_and_failed_attempts_their_reason(self):
+        self.stub(lambda a, e: 0.7)
+        out = []
+        real = sk.rospy.loginfo
+        sk.rospy.loginfo = lambda text, *x: out.append(text)
+        try:
+            self.make()[2].execute(Goal())
+            chosen = [t for t in out if 'push chosen: ' in t]
+            results = [t for t in out if 'result=' in t]
+            self.assertEqual((len(chosen), len(results)), (1, 1))
+            self.assertTrue(results[0].endswith('result=planned') and results[0].startswith('push reach: attempt 1 angle_deg='))
+            self.assertTrue(chosen[0].startswith('push chosen: attempt 1 angle_deg='))
+            f = dict(part.split('=', 1) for part in chosen[0].split(' ') if '=' in part)
+            self.assertIn(':', f['start_joints'])
+            self.assertIn(':', f['end_joints'])
+            self.assertIn(f['flip'], ('0', '1'))
+            plan = sk.PushAside.plan_candidate
+            sk.PushAside.plan_candidate = lambda *a, **k: None
+            self.addCleanup(setattr, sk.PushAside, 'plan_candidate', plan)
+            del out[:]
+            self.make()[2].execute(Goal())
+        finally:
+            sk.rospy.loginfo = real
+        failed = [t for t in out if 'result=failed reason=' in t]
+        planning = [t for t in out if 'planning attempt ' in t]
+        self.assertEqual(len(failed), len(planning))
+        self.assertGreater(len(failed), 0)
+        self.assertTrue(all(len(t.split('reason=')[1]) > 3 for t in failed))
+        self.assertEqual([t for t in out if 'push chosen: ' in t or 'result=planned' in t], [])
+
+    def test_the_joints_are_those_of_the_first_point_towards_the_object_and_the_last_of_the_push(self):
+        ns = types.SimpleNamespace
+        names = ['hover', 'down', 'forward to the contact', 'push', 'back']
+
+        def sub(*points):
+            return ns(trajectory=ns(joint_trajectory=ns(joint_names=['a', 'b'], points=[ns(positions=list(p)) for p in points])))
+        subs = [sub((0.0, 0.0)), sub((9.0, 9.0)), sub((1.0, 2.0), (1.1, 2.1)), sub((3.0, 4.0), (5.0, 6.0)), sub((7.0, 7.0))]
+        push, out, warned = self.make()[2], [], []
+        real, warn = sk.rospy.loginfo, sk.rospy.logwarn
+        sk.rospy.loginfo, sk.rospy.logwarn = out.append, warned.append
+        try:
+            push.log_chosen(self.candidate(), 2, True, names, ns(toMsg=lambda: ns(sub_trajectory=subs)))
+            push.log_chosen(self.candidate(), 2, True, names, ns(toMsg=lambda: (_ for _ in ()).throw(RuntimeError('no message'))))
+        finally:
+            sk.rospy.loginfo, sk.rospy.logwarn = real, warn
+        lines = [t for t in out if 'push chosen' in t]
+        self.assertEqual(lines, ['push chosen: attempt 2 angle_deg=0.0000 flip=1 start_joints=a:1.000000000,b:2.000000000 end_joints=a:5.000000000,b:6.000000000'])
+        self.assertEqual(len(warned), 1)   # the message failed: said, not raised
+        self.assertEqual(len([t for t in out if 'result=planned' in t]), 2)
+
+    def test_a_map_that_was_not_asked_is_not_called_scored(self):
+        asked = []
+        self.stub(lambda a, e: asked.append(1) or 0.7)
+        real = sk.geo.evaluate
+
+        def rejected(scene, d, st, distance, purpose, reach, points, shadow):   # every candidate is rejected before its line is scored
+            c = real(scene, d, st, distance, purpose, None, points, shadow)
+            c.reason = 'table edge'
+            return c
+        sk.geo.evaluate = rejected
+        self.addCleanup(setattr, sk.geo, 'evaluate', real)
+        r, lines = self.lines()
+        self.assertEqual((r['outcome'], asked, lines), (oc.NO_FEASIBLE_PUSH, [], []))
+        self.assertEqual(r['reachability'], 'reachability not asked: no candidate left to score')
+        self.assertEqual(sk.NOT_ASKED, r['reachability'])
+
+    def test_a_failure_in_mid_ranking_leaves_no_lines(self):
+        n = [0]
+
+        def score(a, e):
+            n[0] += 1
+            return 'no transform' if n[0] > 1 else 0.9   # the first line was scored already
+        self.stub(score)
+        r, lines = self.lines()
+        self.assertEqual((r['outcome'], lines), (oc.EXECUTED_UNVERIFIED, []))
+        self.assertEqual(r['reachability'], self.NOT + ' (no transform)')
+
+    def test_a_line_that_cannot_be_written_stops_no_push(self):
+        self.stub(lambda a, e: 0.7)
+        real = sk.geo.evaluate
+
+        def broken(*a, **k):
+            c = real(*a, **k)
+            c.terms.pop('field', None)
+            return c
+        sk.geo.evaluate = broken
+        try:
+            r, lines = self.lines()
+        finally:
+            sk.geo.evaluate = real
+        self.assertEqual((r['outcome'], r['reachability']), (oc.EXECUTED_UNVERIFIED, 'reachability scored'))
+        self.assertFalse([t for t in lines if 'approach=' in t])
+
     def test_a_service_that_fails_is_not_out_of_reach(self):
         for answer, said in ((lambda a, e: 'no transform', 'no transform'), (lambda a, e: 'no transform' if a[0] < 0 else 0.5, 'no transform'),
                              (lambda a, e: '', 'gave no answer'), (lambda a, e: RuntimeError('down'), 'down'),
@@ -1901,7 +2142,6 @@ class TestReach(Base):
             self.assertNotIn('out of reach', r['rejections'])
             PARAMS['~push_reach_service'] = ''
             without = self.make()[2].execute(Goal())
-            PARAMS.pop('~push_reach_service')
             self.assertEqual((r['candidates_feasible'], r['rejections']), (without['candidates_feasible'], without['rejections']))
 
 
