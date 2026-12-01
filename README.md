@@ -163,3 +163,133 @@ To run pre-commit automatically before committing in the local repo, install the
 
 ```bash
 pre-commit install
+```
+
+## Push aside (grasplan `push_aside`)
+
+### What it does
+The arm pushes one object along its table with the fingers of the open gripper, on purpose and slowly, to uncover what it hides
+(`reveal`) or to move it out of the way (`reposition`). The skill chooses the push from what the robot knows: the object's
+box, the table top, the other objects and the camera position. It plans the whole motion as one task (approach, down, forward
+to the contact, push, back, up), checks it against the planning scene and the table edge before anything moves, executes it at
+a capped speed (0.03 m/s, never above 0.05) and retreats.
+
+The skill does not judge its own result. The caller looks at the scene before and after and compares (see "How to read a result").
+
+### Switching it on
+The skill is off in code. It runs only when the node parameter `~push_aside_enabled` is true. Off, every goal is refused with
+the reason "push-aside is switched off".
+
+| Flag (ROS parameter, off in code) | Class | Meaning |
+| --- | --- | --- |
+| `push_aside_enabled` | careful | allows the push action: a new arm motion with deliberate contact |
+| `push_reachability_ranking` (launch argument; it starts the reachability map node and names its service in `~push_reach_service`) | careful | ranks the push candidates by the arm's reachability along the push (see "How the push is chosen") |
+
+"careful" means: test it with the real robot only with the emergency stop in hand, one supervised run at a time. Pushing with
+contact to neighbouring objects is not part of this version and has no flag. Real-robot status: no real-robot run has been done.
+
+### How to call it
+Action `PushObject` (action name `push_object`, namespaced like the other grasplan actions). The server is hosted by the pick node, which must run with `~use_mtc`; the parameter `~push_aside_enabled` is read on that node. A pick and a push never run together: the second goal is refused. The goal names an object known
+to the pose selector; observe the scene first, the server fills the planning scene from the pose selector like a pick does.
+
+- `object_id`: the object (`<class>_<instance id>`)
+- `purpose`: `reveal` (default) or `reposition`
+- `distance`: metres, 0 = chosen by the server; `reposition` needs a distance and a direction
+- `direction_hint`: preferred direction in the planning frame, zero = chosen by the server
+- `view_point`: the camera position of the observation, in the map frame for direct callers. Without it every push is refused (`reposition` too), because what the object hides cannot be told, unless the goal sets `allow_unknown_space`.
+- `allow_unknown_space`: treat the space the observer cannot see behind the object as free.
+- `allow_side_collisions`: always refused in this version.
+
+Cancelling the goal stops the arm and plans the way back once; that way back cannot be cancelled by the same request. Before the way back is planned the skill waits until the arm joints stand still (at most 3 s), because the arm keeps moving for up to about a second after a stop; the way back starts from where the arm really is. If the arm is not still in time, no way back is started, the arm may still move, and the reason says so. Before every arm motion the skill also checks that the first point of the path is close to where the arm is (the controller's start tolerance); if not, nothing is sent and the reason names the joint and the difference. Tested once in the simulation (see "Before the push"): the stop and the way back worked. The box ran on about 2 cm after the stop request (simulator measurement: about half is the arm slowing down over half a second, the other half is a delay of about a third of a second before it starts to slow, and why it keeps its speed for that time is not yet known; it does not carry over to the real robot). How to stop a push from a script: cancel the goal. In the simulator a cancel of the action goal, and `cancel_manipulation()` of the Robot API from a second thread, each ended the push (the box moved 1.3 cm and 0.8 cm in the 3 s after the stop). A Ctrl+C (SIGINT) to the Python process that called `push_aside` did not stop the push: the arm went on (the box moved 8.4 cm in the 3 s after the signal), and the call returned only about 70 s later. One trial per way, in the simulator only.
+
+From Python, use the Robot API: `robot.arm.push_aside(object_id, purpose='reveal')` (for the Mobipick: package `mobipick_api`). It observes, pushes,
+observes again, classifies and stores the measured pose.
+
+### How the push is chosen
+Candidate directions around the object are ranked: the push must end well inside the table (a circle that holds the object however it turns keeps the edge margin
+inside the table at every step; an object that already stands nearer to an edge may only be pushed in directions that
+increase its distance to every such edge), keep clear of other objects, and, for `reveal`, uncover
+the hidden area behind the object. The push length for `reveal` comes from the object's width across the view ray plus 3 cm; a push is at most 0.25 m by default (`~push_max_distance`) and never more than 0.30 m, and the edge margin is 0.05 m by default (`~push_edge_margin`, at least 0.04 m). The edge rule usually cuts the reveal length, so one push uncovers only the side of the hidden area that the object moves away from (see "Limits"). Contact height: only the fingertips touch the object. The part of the gripper above the fingertip (the inner knuckle) does not reach lower than the fingertip, but it is thicker along the push direction, so beside the wall of a tall object it would arrive first and stop the motion. The tool therefore never stands lower than 0.025 m below the top of the object (the parameter push_clear_height, 0.01 to 0.030 m). The contact point is raised to that height (never lower than the old default height for objects up to 5 cm tall, which are unchanged). A tall object whose raised contact would be above half of its depth along the push is refused with the text "would tip over: the gripper has to stand near the top to clear it", because pushing it that high could topple it. The planned contact point is where the first fingertip point touches, also on a slanted side; where another gripper part would still enter the wall, planning fails and the goal is refused.
+
+With the launch argument `push_reachability_ranking` (off by default) the skill also asks the reachability map of the arm (package `arm_reachability`; its node loads a map built beforehand and never builds one during a run) about the straight line the tool would really drive. A line that no sampled arm pose reaches is left out; for the others the lowest comfort value along the line is one term of the ranking score, beside the distance from other objects, the push length and the purpose. The option needs `push_aside_enabled`, and the node only loads a map: build it beforehand (see the `arm_reachability` README), or the node ends with an error. Two limits: only the line from the approach point to the end of the push is scored (not the hover, the way up or the way back), and a line is left out when no sampled pose was found for it, which does not prove it unreachable. Without a named service, or when the service is missing or fails, the push is planned without it (every line ranks the same) and the result field `reachability` says "reachability not used in the ranking" and why.
+
+### How to read a result
+The action returns only: `NO_FEASIBLE_PUSH`, `INSUFFICIENT_PERCEPTION`, `EXECUTION_FAILURE` or `EXECUTED_UNVERIFIED` (the arm moved and
+nothing is known about the object). The Robot API observes again and turns that into one of seven outcomes:
+
+| Outcome | Meaning |
+| --- | --- |
+| `SUCCESS` | found again, moved along the direction by at least 80 % of the intended length |
+| `PARTIAL_SUCCESS` | found again, moved at least 2 cm but less than 80 % |
+| `NO_DISPLACEMENT` | found again, moved less than 2 cm |
+| `NO_FEASIBLE_PUSH` | no push passed the checks; the arm touched nothing |
+| `INSUFFICIENT_PERCEPTION` | object, table or view unknown; the object was not touched (a second look after the two fixed moves may have moved the arm) |
+| `EXECUTION_FAILURE` | the motion did not finish (controller error, protective stop, watchdog, cancel), the object left its table, or nothing moved at all (switched off, a pick running, no MTC, bad arguments); the field `contact_made` tells whether the object was touched; `contact_made` false does not mean the arm did not move (the two fixed moves before the push may have moved it) |
+| `VERIFICATION_FAILURE` | the motion finished but the object was not found again, or found twice. The look after the push searches only near the expected end pose, so this also means "the object may be elsewhere on the table" (for example when it did not stand where the push expected it), not only "touched and lost" |
+
+Every result carries a plain-language `reason`, the intended and the measured displacement, whether the table edge margin was violated and whether it was checked, and the objects
+that became visible. The stored entry of the object is removed only when the push was stopped or the arm state is unknown, or the object was not found again; observe again before the next goal. After a failure with contact where the object is found again, the measured pose is stored.
+
+### Before the push: the two fixed moves and the object's own map cells
+Order of a goal: the refusal checks, then the object goes into the planning scene and the camera position is fixed once in the
+map frame. A first geometric check follows (free the object's own cells, read the map, test the candidates): if no push is
+possible, the goal is refused here and **the arm has not moved at all**. Otherwise the arm makes the same two fixed moves
+away from the box that a pick of a known object makes first (fixed named poses, the same for any object, run through the pick's own guarded named moves). Without them the way from the
+look pose to the point above the box was refused by the arm's motion guard. After the second move the object's cells are freed again, the map is read
+again and the candidates are tested again; this second test decides, against the occupied points of both map reads together
+(a cell seen at the look and freed by the sensor's rays during the moves still blocks a push). Then the motion is planned.
+If the moves are not used on this robot or in this mode, the push makes no detour and a refusal by the motion guard is reported as it is.
+
+The object's own cells are freed because the object, attached to the gripper for planning, would otherwise stand in its own
+cells and the push would stop at zero distance. Only the cells inside the object's box as measured (no padding) are freed,
+before the first map read, and again after the moves (twice when the arm makes the moves, once otherwise); clutter one cell (2.5 cm) or more beyond the surface stays. Freed cells fill again with the next observation
+in which the object is no longer there.
+
+What follows from this:
+- A refusal between the moves and the push has `contact_made` false although the arm moved. `contact_made` false does not mean
+  "no arm motion": a refusal after the first move has started ends with where the arm stands (the last pose, or the place a failed move left it). The checks and the first geometric test come before any arm motion; a refusal there means the arm did not move.
+- Each move is checked: a failure, a refusal by the guard or an exception stops the goal, names the pose, and nothing more is freed or
+  planned. A stop request is seen before the first move, between the moves and after the second. A running named move
+  is a blocking call that a stop request does not interrupt (as in every pick); on the real robot the emergency stop is the
+  stop for it.
+- The place the object may be in is written also when the way back failed and the arm stands at the contact: the old box is
+  known to be wrong, and the written box covers the gripper (the reason says so). It is not written when the arm may still
+  move.
+- The detour has no flag of its own: it exists only inside the push skill, which is off in code.
+- After a stop, the arm is waited for until its joints stand still, then the tool position is read (at or after that time) for the
+  travel and for the way back; a position that is older is not used (the travel is then unknown and no way back is started).
+- Tested in the simulation, a single box alone on the table, each a check and not one of the counted trials. A push to the end: SUCCESS (the box
+  moved 0.138 m of 0.152 m planned, the box stayed on its table; it was the only object on that table), with both fixed moves and every stage
+  accepted by the planner's cable guard. A push cancelled after 3 cm of box movement: the report was EXECUTION_FAILURE, stopped on request, with contact; the way back
+  ran (the tool ended 0.05 m behind the contact point and 0.15 m higher), the way back did not move the box, the scene was restored, no protective stop. One bar was missed
+  by 1.4 mm: the box moved 0.0514 m, the bar was at most 0.05 m. The report text names no place for the box in this case; the place is in the planning scene and contains the box's true footprint.
+  The series of scenes that followed is summed up in "How it is tested".
+
+### Limits
+- Tall objects that would tip when pushed at the height the gripper needs are refused (see the contact height above); short objects are unchanged.
+- An object less than 0.14 m deep along the view cannot be uncovered behind: the fingers would reach into the hidden area. Refused. (This follows from the design; no simulation run pushed such a small object.)
+- One push uncovers only one side of what the object hides. On a 0.80 m table the edge rule let the box move 0.152 m, while uncovering its whole shadow needed about 0.336 m. With no other objects around, the two opposite directions score equal to within 0.001, so which side gets uncovered is decided by small differences. If the wanted object is not in the list after a `SUCCESS`, look again, then push the other way.
+- `VERIFICATION_FAILURE` does not tell "the object did not follow" from "the object is lost": a box standing 0.15 to 0.25 m away from where the push expected it was answered `VERIFICATION_FAILURE` every time.
+- Near a table edge the reachability map scored the candidate lines as reachable, yet every feasible direction failed in motion planning (no IK above the approach, the push too short, or the cable guard): `NO_FEASIBLE_PUSH`.
+- The table edge rule is strict and never relaxed: near an edge it often leaves no feasible push.
+- Unseen low clutter is read from the octomap only. Where the sensor configuration masks the cloud near collision objects (10 cm on
+  one robot configuration) nothing lower than that is seen. A depth-picture source for this: not yet built.
+- On the way back after a stop in mid-push the gripper may touch the pushed object again (only the object, at push speed). The box ran on about 2 cm after a stop in the simulator; on the real robot that number is not known.
+- No force limit and no preview of the push: not yet built.
+- Switched off = push goals are refused; a direct call of the Robot API (`arm.push_aside`) still makes the first look (the arm moves to its look pose) before the skill refuses, because the readiness check asks only whether the push action server is there. The answer is then `EXECUTION_FAILURE`.
+- The table and the camera position are taken as given.
+
+### How it is tested
+- Geometry, outcome classification and motion planning are pure functions with unit tests (`src/grasplan/test/test_push_aside_geometry.py`,
+  `test_push_aside_skill.py`, `test_push_aside_motion.py`), offline, no ROS master needed. A mutation test record for the skill: not yet.
+- Simulation, single pushes: box alone, to the end and cancelled after 3 cm; the cancel run met five of six bars (the box's travel missed by 1.4 mm).
+- Simulation, a series of scenes (a test bench outside this package that calls the Robot API directly, without the language planner; ground truth from the simulator):
+  - box alone: `SUCCESS` 5 of 5, with and without the reachability ranking;
+  - box hiding an object behind it: revealed 5 of 5, with and without the ranking;
+  - one object beside the box: the push went the free way 3 of 3; boxed in by other objects: `NO_FEASIBLE_PUSH` 3 of 3, as wanted;
+  - box near a table edge: `NO_FEASIBLE_PUSH` 3 of 3 (failed: no feasible line could be planned; the edge margin held);
+  - box shifted 0.15 m or 0.25 m away from where the push expected it: `VERIFICATION_FAILURE` 6 of 6 in two sets (failed: the wanted answer was `NO_DISPLACEMENT` or `PARTIAL_SUCCESS`);
+  - a small object hidden off-centre behind the box: not revealed in 5 of 5 (`SUCCESS`, but the push uncovered the other side), and a known object found by a look after the push in 2 of 4 (failed; one push uncovers one side);
+  - stopping a push: a goal cancel and a thread cancel stopped it, a Ctrl+C to the calling process did not (one trial each).
+  Scenes with several hidden objects were not built: no hidden spot with enough clearance existed for the objects used.
+- Real robot: not yet.
