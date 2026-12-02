@@ -37,6 +37,7 @@ import traceback
 
 from grasplan.tools.support_plane_tools import (
     obj_to_plane,
+    wait_for_known_object,
     adjust_plane,
     gen_place_poses_from_plane,
     make_plane_marker_msg,
@@ -653,6 +654,41 @@ class PlaceTools:
             text += f'; the attempt before this one failed: {earlier}'
         return text
 
+    def support_in_scene(self, support_object, earlier=''):
+        '''whether the support surface is in the planning scene, read again up to 3 times over about 1 s when it is
+        missing: it can be missing for a moment while another node renews the scene (sim: once in 90 places, a place
+        ordered 0.2 s after its pick ended with a raw exception); found again, the scene objects go into the tf buffer
+        again (the support's frame came with it). Still missing: a clear failure text, no exception; earlier is why
+        an earlier attempt of the same goal failed, kept in that text'''
+        found, rereads, names = wait_for_known_object(support_object, self.scene)
+        known = ', '.join(sorted(names)) or 'none'
+        if found:
+            if rereads:
+                rospy.logwarn(f'{support_object} was missing from the planning scene for a moment (objects in it then: '
+                              f'{known}); found it again at re-read {rereads}')
+                # its frame was not in the scene when this try put the scene objects into the tf buffer: put them in
+                # again, else the plane cannot be turned into place poses (no tf to the support on a fresh node)
+                self.add_planning_scene_objects(self.scene)
+            return True
+        return self.fail(self.with_earlier(
+            f'cannot place on {support_object}: {support_object} is not in the planning scene (still missing after '
+            f'{rereads} more reads over about 1 s; objects in it: {known}), so the place has no surface to place on',
+            earlier))
+
+    @staticmethod
+    def with_earlier(text, earlier):
+        '''the failure text, and why an earlier attempt of the same goal failed (often where the trouble began)'''
+        return f'{text}; the attempt before this one failed: {earlier}' if earlier else text
+
+    def support_lost_text(self, support_object, error, earlier=''):
+        '''the support surface went missing from the planning scene after the check (or is no box): say why instead of
+        raising; error is the ValueError or KeyError of the scene lookup (a KeyError's message is only the key)'''
+        if isinstance(error, KeyError):   # the dict lookup of the object: its message is only the key
+            reason = f'{support_object} is no longer in the planning scene (gone since the check)'
+        else:
+            reason = str(error)
+        return self.with_earlier(f'cannot place on {support_object}: {reason}', earlier)
+
     def place_tried_text(self, support_object):
         '''"80 place poses on table_3 tried in 3 attempts, 47.4 s; 0 of the last 50 had a free footprint": every
         place pose handed to MoveIt or MTC in this goal, and how many of the last drawn ones cleared the perceived
@@ -893,7 +929,12 @@ class PlaceTools:
         action_client = self.place_action_client
 
         # generate plane from object surface
-        plane = obj_to_plane(support_object, self.scene)
+        if not self.support_in_scene(support_object, earlier):
+            return False
+        try:
+            plane = obj_to_plane(support_object, self.scene)
+        except (ValueError, KeyError) as e:   # gone again since the check (ValueError, or KeyError between the two
+            return self.fail(self.support_lost_text(support_object, e, earlier))   # reads), or not a box
 
         # scale down plane to account for obj width and length
         plane = adjust_plane(plane, -0.15, -0.15)
@@ -916,19 +957,22 @@ class PlaceTools:
         # ~place_max_reach_fallback (the comfortable re-pick distance is no hard limit, MTC decides the reach)
         radii = self.place_reach_radii()
         for k, radius in enumerate(radii):
-            local_place_poses = gen_place_poses_from_plane(
-                self.place_action_server,
-                object_class_tbp,
-                support_object,
-                plane,
-                self.scene,
-                frame_id=support_object,
-                number_of_poses=number_of_poses,
-                min_dist=self.min_dist,
-                ignore_min_dist_list=self.ignore_min_dist_list,
-                within=self.reach_disk(support_object, radius),
-                **sampling_options,
-            )
+            try:
+                local_place_poses = gen_place_poses_from_plane(
+                    self.place_action_server,
+                    object_class_tbp,
+                    support_object,
+                    plane,
+                    self.scene,
+                    frame_id=support_object,
+                    number_of_poses=number_of_poses,
+                    min_dist=self.min_dist,
+                    ignore_min_dist_list=self.ignore_min_dist_list,
+                    within=self.reach_disk(support_object, radius),
+                    **sampling_options,
+                )
+            except (ValueError, KeyError) as e:   # the support read again for its height: gone since the check
+                return self.fail(self.support_lost_text(support_object, e, earlier))
 
             if self.place_action_server.is_preempt_requested():
                 rospy.logwarn('Preemption requested. Cancelling goal.')

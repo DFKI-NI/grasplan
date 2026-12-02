@@ -20,6 +20,7 @@
 
 import copy
 import os
+import time
 import random
 import rospy
 import tf
@@ -451,6 +452,28 @@ def get_obj_from_planning_scene(obj_name: str, planning_scene: PlanningScene) ->
     if obj_name not in planning_scene.get_known_object_names():
         raise ValueError(f"Object '{obj_name}' not in planning scene")
     return planning_scene.get_objects([obj_name])[obj_name]
+
+
+def wait_for_known_object(obj_name: str, planning_scene: PlanningScene, rereads: int = 3, interval: float = 0.33,
+                          sleep=None):
+    """
+    Whether an object is in the MoveIt planning scene; when it is missing, read the scene's object names again up to
+    rereads times, interval seconds apart. An object can be missing for a moment while another node renews the scene.
+
+    Returns
+    -------
+    tuple
+        (found, rereads used, the object names of the first read): the names say what the scene held at the miss.
+    """
+    sleep = sleep or time.sleep
+    names = list(planning_scene.get_known_object_names())
+    if obj_name in names:
+        return True, 0, names
+    for reread in range(1, rereads + 1):
+        sleep(interval)
+        if obj_name in planning_scene.get_known_object_names():
+            return True, reread, names
+    return False, rereads, names
 
 
 def obj_to_plane(support_obj: str, planning_scene: PlanningScene, offset: float = 0.001) -> List[Point]:
